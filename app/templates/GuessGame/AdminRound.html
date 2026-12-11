@@ -28,6 +28,9 @@
         List {{ listing.list_price | money }} &middot; {{ listing.beds | num }} bd / {{ listing.baths | num }} ba / {{ '{:,}'.format(listing.sqft) if listing.sqft }} sqft
         &middot; pending since {{ listing.pending_date }} ({{ listing.days_pending() }} days)
         {% if listing.final_price %}&middot; <b>sold {{ listing.final_price | money }}</b>{% if listing.sold_date %} on {{ listing.sold_date }}{% endif %}{% endif %}
+        <div style="margin-top:6px">Wayber guessed <b>{{ listing.wayber_guess | money if listing.wayber_guess else 'n/a' }}</b>{% if listing.wayber_model %} ({{ listing.wayber_model }}){% endif %}
+            &middot; Zillow (hidden until sold) <b>{{ listing.zillow_guess | money if listing.zillow_guess else 'n/a' }}</b>
+            {% if listing.final_price %}&middot; off by {{ listing.house_error(listing.wayber_guess) | money if listing.wayber_guess else 'n/a' }} / {{ listing.house_error(listing.zillow_guess) | money if listing.zillow_guess else 'n/a' }}{% endif %}</div>
         <div class="thumbs">{% for url in listing.photos[:10] %}<a href="{{ url }}" target="_blank"><img src="{{ url }}" loading="lazy"></a>{% endfor %}</div>
     </div>
 
@@ -75,13 +78,18 @@
         <b>Guesses ({{ guesses | length }})</b>
         <a href="{{ url_for('guessgame_bp.export_entrants', listing_id=listing.id) }}" style="float:right">Export CSV</a>
         <table>
-            <tr><th>Rank</th><th>Name</th><th>Email</th><th>Instagram</th><th>Guess</th><th>Off by</th><th>Submitted (UTC)</th></tr>
+            <tr><th>Rank</th><th>Name</th><th>Email</th><th>Instagram</th><th>Guess</th><th>Off by</th><th>Beat Wayber</th><th>Beat Zillow</th><th>Submitted (UTC)</th></tr>
+            {% set w_err = listing.house_error(listing.wayber_guess) %}
+            {% set z_err = listing.house_error(listing.zillow_guess) %}
             {% for g in guesses %}
                 <tr><td>{{ g.rank or '' }}</td><td>{{ g.name }}</td><td>{{ g.email }}</td>
                     <td>{{ '@' ~ g.instagram if g.instagram else '' }}</td><td>{{ g.guessed_price | money }}</td>
-                    <td>{{ g.error | money if g.error is not none else '' }}</td><td>{{ g.created_at.strftime('%Y-%m-%d %H:%M') }}</td></tr>
+                    <td>{{ g.error | money if g.error is not none else '' }}</td>
+                    <td>{{ ('yes' if g.error < w_err else 'no') if g.error is not none and w_err is not none else '' }}</td>
+                    <td>{{ ('yes' if g.error < z_err else 'no') if g.error is not none and z_err is not none else '' }}</td>
+                    <td>{{ g.created_at.strftime('%Y-%m-%d %H:%M') }}</td></tr>
             {% else %}
-                <tr><td colspan="7" class="muted">No guesses yet.</td></tr>
+                <tr><td colspan="9" class="muted">No guesses yet.</td></tr>
             {% endfor %}
         </table>
     </div>

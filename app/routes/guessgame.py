@@ -9,6 +9,9 @@ from flask import Blueprint, render_template, request, jsonify, Response, abort,
 from app.config import GuessGameConfig as GC
 from app.DBFunc.GuessGameController import guessgamecontroller, _money, _fmt_num
 from app.DBModels.GuessGame import GameGuess
+from app.DBModels.WayberModel import WayberModelVersion
+from app.extensions import db
+from app.PriceModel import WayberModel as wayber
 
 guessgame_bp = Blueprint('guessgame_bp', __name__)
 
@@ -62,8 +65,13 @@ def game_page(listing_id):
     listing = guessgamecontroller.get_listing(listing_id)
     if not listing:
         abort(404)
+    house_results = []
+    if listing.status == 'sold':
+        house_results = [(name, value, guessgamecontroller.beat_count(listing, value))
+                         for name, value in (('Wayber', listing.wayber_guess), ('Zillow', listing.zillow_guess))
+                         if value is not None]
     return render_template('GuessGame/Game.html', listing=listing,
-                           guess_count=listing.guesses.count())
+                           guess_count=listing.guesses.count(), house_results=house_results)
 
 
 @guessgame_bp.after_request
@@ -145,8 +153,35 @@ def admin():
         ranked = guessgamecontroller.ranked_guesses(listing)
         rounds.append({'listing': listing, 'guess_count': len(ranked),
                        'winner': ranked[0] if listing.status == 'sold' and ranked else None})
+    live_version, _ = wayber.load_live()
     return render_template('GuessGame/Admin.html', rounds=rounds, runs=guessgamecontroller.recent_runs(),
-                           config=GC, notice=request.args.get('notice'))
+                           config=GC, notice=request.args.get('notice'),
+                           board=wayber.scoreboard(), board30=wayber.scoreboard(days=30), live_version=live_version,
+                           versions=WayberModelVersion.query.order_by(WayberModelVersion.trained_at.desc()).limit(8).all())
+
+
+@guessgame_bp.route('/game/admin/retrain', methods=['POST'])
+@admin_required
+def admin_retrain():
+    row = wayber.retrain()
+    added = wayber.predict_pending() if row.promoted else 0
+    return redirect(url_for('guessgame_bp.admin', notice=f"Trained {row.version}: {row.notes}."
+                            + (f" Logged guesses for {added} pending homes." if added else '')))
+
+
+@guessgame_bp.route('/game/admin/<int:listing_id>/house-guesses', methods=['POST'])
+@admin_required
+def admin_house_guesses(listing_id):
+    """(Re)set Wayber's and Zillow's guesses for a round with no player guesses yet (1 Zillow call)."""
+    listing = guessgamecontroller.get_listing(listing_id)
+    if not listing:
+        abort(404)
+    if listing.guesses.count():
+        return redirect(url_for('guessgame_bp.admin', notice=f'Round {listing_id} already has guesses; its house guesses are locked.'))
+    ok = guessgamecontroller.set_house_guesses(listing)
+    db.session.commit()
+    return redirect(url_for('guessgame_bp.admin', notice=f"Round {listing_id}: Wayber {_money(listing.wayber_guess)}, "
+                            f"Zillow {_money(listing.zillow_guess)}" + ('' if ok else ' (no live Wayber model yet)')))
 
 
 @guessgame_bp.route('/game/admin/add', methods=['POST'])
@@ -192,11 +227,14 @@ def export_entrants():
     out = io.StringIO()
     writer = csv.writer(out)
     writer.writerow(['listing_id', 'address', 'name', 'email', 'instagram', 'guessed_price',
-                     'final_price', 'off_by', 'rank', 'submitted_utc'])
+                     'final_price', 'off_by', 'rank', 'submitted_utc', 'intent', 'marketing_optin',
+                     'utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'country', 'region'])
     for g in query.all():
         writer.writerow([g.listing_id, g.listing.address, g.name, g.email, g.instagram or '',
                          g.guessed_price, g.listing.final_price or '', g.error if g.error is not None else '',
-                         g.rank or '', g.created_at.strftime('%Y-%m-%d %H:%M')])
+                         g.rank or '', g.created_at.strftime('%Y-%m-%d %H:%M'), g.intent or '',
+                         'yes' if g.marketing_optin else 'no', g.utm_source or '', g.utm_medium or '',
+                         g.utm_campaign or '', g.utm_content or '', g.country or '', g.region or ''])
     filename = f"guess_the_price_entrants{'_' + str(listing_id) if listing_id else ''}.csv"
     return Response(out.getvalue(), mimetype='text/csv',
                     headers={'Content-Disposition': f'attachment; filename={filename}'})

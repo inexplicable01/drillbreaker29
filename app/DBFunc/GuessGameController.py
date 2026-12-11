@@ -10,6 +10,8 @@ from sqlalchemy.sql import func
 from app.config import GuessGameConfig as GC, PENDING, RECENTLYSOLD
 from app.DBModels.BriefListing import BriefListing
 from app.DBModels.GuessGame import GameListing, GameGuess, GameRun
+from app.DBModels.WayberModel import WayberModelVersion
+from app.PriceModel import WayberModel as wayber
 from app.EmailHelper.EmailSender import send_email
 from app.extensions import db
 from app.useful_func import print_and_log
@@ -101,6 +103,27 @@ def parse_guess_price(raw):
     return int(round(value))
 
 
+INTENTS = {'selling', 'buying', 'both', 'playing'}
+
+
+def _clip(value, length):
+    value = str(value or '').strip()
+    return value[:length] or None
+
+
+def _lead_fields(data):
+    """Optional lead data from the wayber.ai guess page; bad values are dropped, never rejected."""
+    intent = str(data.get('intent') or '').strip().lower()
+    optin = data.get('marketing_optin')
+    return {
+        'intent': intent if intent in INTENTS else None,
+        'marketing_optin': optin is True or str(optin).strip().lower() in ('true', '1', 'yes', 'on'),
+        **{k: _clip(data.get(k), 100) for k in ('utm_source', 'utm_medium', 'utm_campaign', 'utm_content')},
+        'country': (_clip(data.get('country'), 2) or '').upper() or None,
+        'region': _clip(data.get('region'), 10),
+    }
+
+
 class GuessGameController():
 
     def __init__(self):
@@ -131,7 +154,7 @@ class GuessGameController():
         if listing.status != 'open':
             return 409, {'ok': False, 'error': 'Guessing is closed for this home.'}
 
-        name = str(data.get('name') or '').strip()
+        name = str(data.get('name') or data.get('first_name') or '').strip()
         email = str(data.get('email') or '').strip().lower()
         instagram = str(data.get('instagram') or '').strip().lstrip('@')
         guessed_price = parse_guess_price(data.get('guess'))
@@ -152,7 +175,7 @@ class GuessGameController():
             return 409, {'ok': False, 'error': 'You\'ve already locked in a guess for this home.'}
 
         guess = GameGuess(listing_id=listing.id, name=name, email=email,
-                          guessed_price=guessed_price, instagram=instagram or None)
+                          guessed_price=guessed_price, instagram=instagram or None, **_lead_fields(data))
         db.session.add(guess)
         try:
             db.session.commit()
@@ -183,12 +206,12 @@ class GuessGameController():
             if force_pick or self.should_pick_today():
                 picks = self.pick_listings()
                 if picks:
-                    if not send_email(self._package_subject(picks), GC.PACKAGE_RECIPIENT, self.package_email_html(picks)):
-                        raise RuntimeError('Game package email failed to send')
+                    self.send_package(picks)
             run.picks = len(picks)
             run.status = 'success'
             run.message = (f"Picked {len(picks)}: " + '; '.join(p.address for p in picks)) if picks else \
                 ('No eligible homes found' if (force_pick or self.should_pick_today()) else 'Not a pick day')
+            run.message += ' | ' + self.wayber_daily()
         except Exception as e:
             db.session.rollback()
             run.status = 'failed'
@@ -202,6 +225,23 @@ class GuessGameController():
         print_and_log(f"[GuessGame] run {run.id} {run.status}: picks={run.picks} checked={run.checked} "
                       f"scored={run.scored} expired={run.expired} api_calls={run.api_calls} | {run.message.splitlines()[0] if run.message else ''}")
         return run
+
+    def wayber_daily(self):
+        """Score sold predictions, retrain weekly, and guess every newly pending home. Never fails the game run."""
+        try:
+            scored = wayber.score_predictions()
+            latest = WayberModelVersion.query.order_by(WayberModelVersion.trained_at.desc()).first()
+            trained = ''
+            if latest is None or datetime.utcnow() - latest.trained_at >= timedelta(days=GC.WAYBER_RETRAIN_DAYS):
+                row = wayber.retrain()
+                trained = f", trained {row.version} ({'promoted' if row.promoted else 'kept live'})"
+            predicted = wayber.predict_pending()
+            return f"Wayber: scored {scored}, predicted {predicted}{trained}"
+        except Exception as e:
+            db.session.rollback()
+            print_and_log(f"[Wayber] daily step failed: {e}\n{traceback.format_exc()}")
+            send_email('Wayber model: daily step FAILED', GC.ADMIN_EMAIL, f"<pre>{e}\n{traceback.format_exc()}</pre>")
+            return f"Wayber step failed: {e}"
 
     # ---------- picking ----------
 
@@ -257,8 +297,8 @@ class GuessGameController():
                 db.session.commit()
                 added.append(listing)
                 print_and_log(f"[GuessGame] hand-picked {listing.address} (zpid {zpid})")
-            if added and not send_email(self._package_subject(added), GC.PACKAGE_RECIPIENT, self.package_email_html(added)):
-                raise RuntimeError('Game package email failed to send')
+            if added:
+                self.send_package(added)
             run.status = 'success'
         except Exception as e:
             db.session.rollback()
@@ -299,7 +339,7 @@ class GuessGameController():
             return None, 'missing beds, baths, sqft or price'
 
         street = p.get('streetAddress') or (p.get('address') or {}).get('streetAddress')
-        return GameListing(
+        listing = GameListing(
             zpid=zpid,
             address=f"{street}, {p.get('city')}, {p.get('state')} {p.get('zipcode')}",
             list_price=int(price),
@@ -310,7 +350,36 @@ class GuessGameController():
             photo_urls=json.dumps(photos),
             zillow_url=f"https://www.zillow.com{p['hdpUrl']}" if p.get('hdpUrl') else None,
             status='open',
-        ), None
+        )
+        self.set_house_guesses(listing, p)
+        return listing, None
+
+    def set_house_guesses(self, listing, p=None):
+        """Wayber's model guess and Zillow's Zestimate for a round, from Zillow data (looked up if not given).
+        Returns True if Wayber produced a guess."""
+        p = p or self._lookup(listing.zpid)
+        if not p:
+            return False
+        first, pending = self.listing_timeline(listing)
+        original = (first or {}).get('price') or listing.list_price
+        d2p = None
+        if first and pending:
+            d2p = (datetime.strptime(pending['date'], '%Y-%m-%d') - datetime.strptime(first['date'], '%Y-%m-%d')).days
+        home = {
+            'list_price': original, 'current_price': listing.list_price, 'sqft': listing.sqft, 'beds': listing.beds, 'baths': listing.baths,
+            'home_type': p.get('homeType'), 'zipcode': str(p.get('zipcode') or ''),
+            'lat': p.get('latitude'), 'lon': p.get('longitude'), 'year_built': p.get('yearBuilt'),
+            'lot_sqft': wayber._lot_sqft(p.get('lotAreaValue'), p.get('lotAreaUnits') or p.get('lotAreaUnit')),
+            'd2p': d2p, 'newConstructionType': p.get('newConstructionType'),
+        }
+        zestimate = p.get('zestimate') or None
+        guess, version = wayber.predict_home(home)
+        listing.zillow_guess = int(zestimate) if zestimate else None
+        listing.wayber_guess, listing.wayber_model = guess, version
+        if guess:
+            wayber.record_game_prediction(listing.zpid, guess, version, int(original), listing.list_price,
+                                          listing.zillow_guess, p.get('homeType'), p.get('city'))
+        return guess is not None
 
     def refresh_details(self, listing):
         """Re-pull listing history and listing agent from Zillow (one API call)."""
@@ -411,12 +480,24 @@ class GuessGameController():
             'listing_credit': self.listing_credit(listing),
             'photos': listing.photos,
             'guess_count': listing.guesses.count(),
+            # Wayber's guess is the one to beat; Zillow's stays hidden until the home sells
+            'wayber_guess': listing.wayber_guess,
+            'zillow_guess': listing.zillow_guess if listing.status == 'sold' else None,
+            'beat_wayber_count': self.beat_count(listing, listing.wayber_guess) if listing.status == 'sold' else None,
             'final_price': listing.final_price if listing.status == 'sold' else None,
             'sold_date': listing.sold_date.isoformat() if listing.sold_date else None,
             'accepting_guesses': listing.status == 'open',
             'game_url': self.game_url(listing),
             'created_at': listing.created_at.isoformat() + 'Z',
         }
+
+    @staticmethod
+    def beat_count(listing, house_value):
+        """How many players got strictly closer than a house guess (Wayber or Zillow) on a sold round."""
+        house_error = listing.house_error(house_value)
+        if house_error is None:
+            return None
+        return listing.guesses.filter(GameGuess.error < house_error).count()
 
     @staticmethod
     def listing_timeline(listing):
@@ -494,10 +575,18 @@ class GuessGameController():
         return {
             'hook': hooks[listing.id % len(hooks)],
             'facts': facts,
-            'guess_line': "Guess the sale price in the comments, then lock in your official guess at the link in bio to win.",
+            'guess_line': (f"Wayber's price model says {_money(listing.wayber_guess)}. Think you can beat it? Guess in the comments, "
+                           "then lock in your official guess at the link in bio to win.") if listing.wayber_guess else
+                          "Guess the sale price in the comments, then lock in your official guess at the link in bio to win.",
             'cta': "Follow Wayber so you catch the reveal when it closes.",
             'credit': self.listing_credit(listing),
         }
+
+    def send_package(self, picks):
+        subject, html = self._package_subject(picks), self.package_email_html(picks)
+        failed = [to for to in GC.PACKAGE_RECIPIENTS if not send_email(subject, to, html)]
+        if failed:
+            raise RuntimeError(f"Game package email failed to send to: {', '.join(failed)}")
 
     def _package_subject(self, picks):
         return f"Guess the Price game package: {len(picks)} new home{'s' if len(picks) > 1 else ''} ({datetime.now():%b %d})"
@@ -520,7 +609,9 @@ class GuessGameController():
   <h2 style="margin-top:0">{listing.address}</h2>
   <p><b>List price:</b> {_money(listing.list_price)}<br>
      <b>Days pending:</b> {listing.days_pending()} (since {listing.pending_date:%b %d, %Y})<br>
-     <b>Beds / baths / sqft:</b> {_fmt_num(listing.beds)} / {_fmt_num(listing.baths)} / {listing.sqft:,}</p>
+     <b>Beds / baths / sqft:</b> {_fmt_num(listing.beds)} / {_fmt_num(listing.baths)} / {listing.sqft:,}<br>
+     <b>Wayber's guess (shown to players):</b> {_money(listing.wayber_guess)}{f' (model {listing.wayber_model})' if listing.wayber_model else ''}<br>
+     <b>Zillow's Zestimate (hidden until the reveal):</b> {_money(listing.zillow_guess)}</p>
   <p><b>Listed by:</b> {self._agent_html(listing.agent)}</p>
   <p><b>Listing history:</b></p>
   <table border="1" cellpadding="4" style="border-collapse:collapse;font-size:13px">
@@ -559,11 +650,24 @@ class GuessGameController():
             lines.append(f"{agent.get('mls_name') or 'MLS'} #{agent['mls_id']}")
         return '<br>'.join(l for l in lines if l)
 
+    def house_lines(self, listing, ranked):
+        """'Wayber guessed $X, off by $Y. N of M players beat it.' for Wayber and Zillow."""
+        lines = []
+        for name, value in (('Wayber', listing.wayber_guess), ('Zillow', listing.zillow_guess)):
+            if value is None:
+                continue
+            error = listing.house_error(value)
+            beat = sum(1 for g in ranked if g.error is not None and g.error < error)
+            lines.append(f"<b>{name} guessed:</b> {_money(value)}, off by {_money(error)}"
+                         + (f". {beat} of {len(ranked)} players beat {name}." if ranked else '.'))
+        return '<br>'.join(lines)
+
     def results_email_html(self, listing, ranked):
         diff = listing.final_price - listing.list_price if listing.list_price else None
         header = f"""
 <h2>{listing.address}</h2>
 <p><b>Sold for:</b> {_money(listing.final_price)} (listed at {_money(listing.list_price)}{f', {"+" if diff >= 0 else "-"}{_money(abs(diff))}' if diff is not None else ''})<br>
+{self.house_lines(listing, ranked)}<br>
 <b>Guesses:</b> {len(ranked)}<br>
 <b>Game page:</b> <a href="{self.game_url(listing)}">{self.game_url(listing)}</a></p>"""
         if not ranked:
@@ -577,12 +681,24 @@ class GuessGameController():
 <table border="1" cellpadding="6" style="border-collapse:collapse">
 <tr><th>Rank</th><th>Name</th><th>Email</th><th>Instagram</th><th>Guess</th><th>Off by</th></tr>{rows}</table></div>"""
 
+    @staticmethod
+    def _entrant_house_html(listing, guess):
+        parts = []
+        for name, value in (('Wayber', listing.wayber_guess), ('Zillow', listing.zillow_guess)):
+            error = listing.house_error(value)
+            if error is None:
+                continue
+            verdict = 'You beat it!' if guess.error < error else ('A tie.' if guess.error == error else 'It beat you this time.')
+            parts.append(f"{name} guessed {_money(value)}. {verdict}")
+        return f"<p>{' '.join(parts)}</p>" if parts else ''
+
     def entrant_email_html(self, listing, guess, winner, total):
         return f"""<div style='font-family:Arial,sans-serif;max-width:600px'>
 <p>Hi {guess.name},</p>
 <p>The results are in for <b>{listing.address}</b>. It sold for <b>{_money(listing.final_price)}</b>.</p>
 <p>Your guess was {_money(guess.guessed_price)}, off by {_money(guess.error)}. You placed #{guess.rank} of {total}.
 {'<b>You won!</b> We&#39;ll be in touch shortly.' if guess.id == winner.id else f'The closest guess was {_money(winner.guessed_price)}.'}</p>
+{self._entrant_house_html(listing, guess)}
 <p>Thinking about buying or selling? Wayber helps Washington buyers and sellers keep more of their money. Just reply to this email to talk with us.</p>
 <p>Watch for the next round on Instagram!</p>
 <p>Wayber Team</p></div>"""

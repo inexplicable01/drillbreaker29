@@ -52,6 +52,16 @@
         .closed .big { font-size: 34px; font-weight: 800; color: var(--accent); }
         .fine { font-size: 12px; color: var(--muted); margin-top: 12px; }
         footer { text-align: center; color: var(--muted); font-size: 13px; padding: 24px 0; }
+        .rival { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+                 border-left: 4px solid var(--accent); }
+        .rival .who { font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; font-weight: 700; }
+        .rival .price { font-size: 26px; font-weight: 800; }
+        .rival .dare { font-weight: 600; color: var(--accent); }
+        .reveal { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin-top: 14px; text-align: left; }
+        .reveal div { background: var(--bg); border-radius: 8px; padding: 10px 12px; }
+        .reveal .label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+        .reveal .value { font-size: 18px; font-weight: 700; }
+        .reveal .off { font-size: 13px; color: var(--muted); }
     </style>
 </head>
 <body>
@@ -114,6 +124,16 @@
         {% endif %}
     </div>
 
+    {% if listing.status == 'open' and listing.wayber_guess %}
+        <div class="card rival">
+            <div>
+                <div class="who">Wayber&rsquo;s guess</div>
+                <div class="price">{{ listing.wayber_guess | money }}</div>
+            </div>
+            <div class="dare">Our price model made its call.<br>Can you get closer?</div>
+        </div>
+    {% endif %}
+
     {% if listing.status == 'open' %}
         <div class="card">
             <h2 style="margin:0 0 4px;font-size:20px">Lock in your official guess</h2>
@@ -145,7 +165,18 @@
         <div class="card closed">
             <div style="color:var(--muted)">Guessing is closed. This home sold for</div>
             <div class="big">{{ listing.final_price | money }}</div>
-            <div style="color:var(--muted)">Watch Wayber on Instagram for the winner and the next round.</div>
+            {% if listing.wayber_guess or listing.zillow_guess %}
+                <div class="reveal">
+                    {% for name, value, beat in house_results %}
+                        <div>
+                            <div class="label">{{ name }} guessed</div>
+                            <div class="value">{{ value | money }}</div>
+                            <div class="off">off by {{ listing.house_error(value) | money }}{% if guess_count %} &middot; {{ beat }} of {{ guess_count }} player{{ 's' if guess_count != 1 }} beat {{ name }}{% endif %}</div>
+                        </div>
+                    {% endfor %}
+                </div>
+            {% endif %}
+            <div style="color:var(--muted);margin-top:12px">Watch Wayber on Instagram for the winner and the next round.</div>
         </div>
     {% else %}
         <div class="card closed">

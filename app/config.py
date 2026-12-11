@@ -137,6 +137,8 @@ class GuessGameConfig(object):
     GAME_FREQUENCY = os.getenv('GAME_FREQUENCY', 'daily')
     GAME_WEEKDAY = int(os.getenv('GAME_WEEKDAY', '0'))
     MIN_DAYS_PENDING = int(os.getenv('GAME_MIN_DAYS_PENDING', '14'))
+    # Wayber price model retrains when its newest version is this old (runs inside the daily task)
+    WAYBER_RETRAIN_DAYS = int(os.getenv('WAYBER_RETRAIN_DAYS', '7'))
     MAX_DAYS_PENDING = int(os.getenv('GAME_MAX_DAYS_PENDING', '120'))
     PICKS_PER_RUN = int(os.getenv('GAME_PICKS_PER_RUN', '2'))
     MIN_PHOTOS = 5
@@ -144,7 +146,9 @@ class GuessGameConfig(object):
     MAX_PICK_LOOKUPS_PER_RUN = int(os.getenv('GAME_MAX_PICK_LOOKUPS', '8'))
     MAX_STATUS_CHECKS_PER_RUN = int(os.getenv('GAME_MAX_STATUS_CHECKS', '60'))
     EXPIRE_AFTER_DAYS = 90
-    PACKAGE_RECIPIENT = os.getenv('GAME_PACKAGE_RECIPIENT', 'waichak.luk@gmail.com')
+    # Who gets the weekly game package (you plus the marketing person); comma-separated
+    PACKAGE_RECIPIENTS = [e.strip() for e in
+                          os.getenv('GAME_PACKAGE_RECIPIENT', 'waichak.luk@gmail.com,oskargauk@gmail.com').split(',') if e.strip()]
     ADMIN_EMAIL = os.getenv('GAME_ADMIN_EMAIL', 'waichak.luk@gmail.com')
     # Email every entrant the result when a round is scored
     NOTIFY_ENTRANTS = os.getenv('GAME_NOTIFY_ENTRANTS', 'false').lower() == 'true'

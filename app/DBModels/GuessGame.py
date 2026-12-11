@@ -25,8 +25,17 @@ class GameListing(db.Model):
     last_checked_at = db.Column(db.DateTime, nullable=True)
     scored_at = db.Column(db.DateTime, nullable=True)
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    # House players, fixed when the round starts: Wayber's model guess (shown) and Zillow's Zestimate (revealed at the end)
+    wayber_guess = db.Column(db.BigInteger, nullable=True)
+    wayber_model = db.Column(db.String(40), nullable=True)
+    zillow_guess = db.Column(db.BigInteger, nullable=True)
 
     guesses = db.relationship('GameGuess', backref='listing', lazy='dynamic')
+
+    def house_error(self, value):
+        if value is None or self.final_price is None:
+            return None
+        return abs(value - self.final_price)
 
     @property
     def photos(self):
@@ -72,6 +81,15 @@ class GameGuess(db.Model):
     email = db.Column(db.String(255), nullable=False)  # stored lower-case
     guessed_price = db.Column(db.BigInteger, nullable=False)
     instagram = db.Column(db.String(64), nullable=True)
+    # Lead data sent by the wayber.ai guess page
+    intent = db.Column(db.String(20), nullable=True)  # selling, buying, both, playing
+    marketing_optin = db.Column(db.Boolean, nullable=False, default=False)
+    utm_source = db.Column(db.String(100), nullable=True)
+    utm_medium = db.Column(db.String(100), nullable=True)
+    utm_campaign = db.Column(db.String(100), nullable=True)
+    utm_content = db.Column(db.String(100), nullable=True)
+    country = db.Column(db.String(2), nullable=True)
+    region = db.Column(db.String(10), nullable=True)
     error = db.Column(db.BigInteger, nullable=True)  # abs(guess - final_price), set when scored
     rank = db.Column(db.Integer, nullable=True)
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)

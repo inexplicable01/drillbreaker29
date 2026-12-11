@@ -40,7 +40,7 @@
     <h1>Guess the Price: Game Monitor</h1>
     <div class="muted">Picks: {{ config.GAME_FREQUENCY }}{% if config.GAME_FREQUENCY == 'weekly' %} (weekday {{ config.GAME_WEEKDAY }}){% endif %},
         {{ config.PICKS_PER_RUN }} per run, pending &ge; {{ config.MIN_DAYS_PENDING }} days.
-        Package emails go to {{ config.PACKAGE_RECIPIENT }}. Entrant result emails: {{ 'on' if config.NOTIFY_ENTRANTS else 'off' }}.</div>
+        Package emails go to {{ config.PACKAGE_RECIPIENTS|join(', ') }}. Entrant result emails: {{ 'on' if config.NOTIFY_ENTRANTS else 'off' }}.</div>
 
     {% set open_rounds = rounds | selectattr('listing.status', 'equalto', 'open') | list %}
     {% set sold_rounds = rounds | selectattr('listing.status', 'equalto', 'sold') | list %}
@@ -65,6 +65,45 @@
 
     {% if notice %}<div class="notice">{{ notice }}</div>{% endif %}
 
+    <h2>Wayber vs Zillow</h2>
+    <div class="muted">Every home gets one Wayber guess the first time we see it pending, next to Zillow's Zestimate
+        at that moment. Both are scored when it sells. Lower is better (median error vs sale price).
+        Live model: <b>{{ live_version or 'none yet' }}</b>.</div>
+    {% macro pct(v) %}{{ '%.2f%%' % (v * 100) if v is not none else '&ndash;' | safe }}{% endmacro %}
+    <div class="scroll" style="margin-top:8px">
+        <table>
+            <tr><th>Period</th><th>Homes sold</th><th>Wayber error</th><th>Asking-price error</th>
+                <th>With Zestimate</th><th>Wayber</th><th>Zillow</th><th>Wayber closer</th><th>Still pending</th></tr>
+            {% for label, b in [('Last 30 days', board30), ('All time', board)] %}
+                <tr><td>{{ label }}</td><td>{{ b.scored }}</td><td>{{ pct(b.wayber_error) }}</td><td>{{ pct(b.asking_error) }}</td>
+                    <td>{{ b.with_zestimate }}</td><td>{{ pct(b.wayber_error_vs_z) }}</td><td>{{ pct(b.zillow_error) }}</td>
+                    <td>{{ '%d%%' % (100 * b.wayber_wins / b.with_zestimate) if b.with_zestimate else '&ndash;' | safe }}</td>
+                    <td>{{ b.pending_open }}</td></tr>
+            {% endfor %}
+        </table>
+    </div>
+    <div class="bar">
+        <form method="post" action="{{ url_for('guessgame_bp.admin_retrain') }}"
+              onsubmit="return confirm('Retrain the Wayber model now? Takes a minute or two.');">
+            <button class="btn" type="submit">Retrain model now</button>
+        </form>
+        <span class="muted">Retrains automatically every {{ config.WAYBER_RETRAIN_DAYS }} days in the daily run.</span>
+    </div>
+    <div class="scroll">
+        <table>
+            <tr><th>Version</th><th>Trained (UTC)</th><th>Sales</th><th>Holdout error</th><th>List-price error</th>
+                <th>Vs live</th><th>Live?</th><th>Notes</th></tr>
+            {% for v in versions %}
+                <tr><td>{{ v.version }}</td><td>{{ v.trained_at.strftime('%Y-%m-%d %H:%M') }}</td><td>{{ v.train_rows }}</td>
+                    <td>{{ pct(v.holdout_error) }}</td><td>{{ pct(v.list_price_error) }}</td>
+                    <td>{% if v.candidate_error is not none %}{{ pct(v.candidate_error) }} vs {{ pct(v.current_error) }}{% endif %}</td>
+                    <td>{{ 'promoted' if v.promoted else '' }}</td><td class="msg">{{ v.notes or '' }}</td></tr>
+            {% else %}
+                <tr><td colspan="8" class="muted">No model trained yet.</td></tr>
+            {% endfor %}
+        </table>
+    </div>
+
     <form class="add" method="post" action="{{ url_for('guessgame_bp.admin_add_rounds') }}"
           onsubmit="return confirm('Start rounds for these homes and send the package email?');">
         <b>Add specific homes</b>
@@ -77,7 +116,7 @@
     <h2>Rounds</h2>
     <div class="scroll">
         <table>
-            <tr><th>#</th><th>Status</th><th>Address</th><th>List</th><th>Pending</th><th>Guesses</th>
+            <tr><th>#</th><th>Status</th><th>Address</th><th>List</th><th>Wayber</th><th>Zillow</th><th>Pending</th><th>Guesses</th>
                 <th>Sold</th><th>Winner</th><th>Started</th><th></th></tr>
             {% for r in rounds %}
                 {% set l = r.listing %}
@@ -86,6 +125,10 @@
                     <td><span class="pill {{ l.status }}">{{ l.status }}</span></td>
                     <td><a href="{{ url_for('guessgame_bp.admin_round', listing_id=l.id) }}">{{ l.address }}</a></td>
                     <td>{{ l.list_price | money }}</td>
+                    <td>{% if l.wayber_guess %}{{ l.wayber_guess | money }}{% elif r.guess_count == 0 %}
+                        <form method="post" action="{{ url_for('guessgame_bp.admin_house_guesses', listing_id=l.id) }}" style="display:inline">
+                            <button class="btn" type="submit" style="padding:2px 8px">set</button></form>{% endif %}</td>
+                    <td>{{ l.zillow_guess | money if l.zillow_guess else '' }}</td>
                     <td>{{ l.days_pending() }} days</td>
                     <td>{{ r.guess_count }}</td>
                     <td>{{ l.final_price | money if l.final_price else '' }}</td>
@@ -95,7 +138,7 @@
                         &middot; <a href="{{ url_for('guessgame_bp.export_entrants', listing_id=l.id) }}">CSV</a></td>
                 </tr>
             {% else %}
-                <tr><td colspan="10" class="muted">No rounds yet.</td></tr>
+                <tr><td colspan="12" class="muted">No rounds yet.</td></tr>
             {% endfor %}
         </table>
     </div>
