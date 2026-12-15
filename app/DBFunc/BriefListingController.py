@@ -177,10 +177,12 @@ class BriefListingController():
 
     def forSaleInSearchNeigh(self, search_neigh):
 
+        # Every type the stale re-check covers (ListingSync.RECHECK_HOMETYPES); manufactured homes and land
+        # used to be left out, so they stayed FOR_SALE after they sold or came off the market
         unfiltered = BriefListing.query.filter(
             BriefListing.search_neigh == search_neigh,
             BriefListing.homeStatus == "FOR_SALE",
-            BriefListing.homeType.in_(Config.HOMETYPES + ['MULTI_FAMILY'])
+            BriefListing.homeType.in_(Config.HOMETYPES + ['MULTI_FAMILY', 'MANUFACTURED', 'LOT'])
 
         ).all()
 

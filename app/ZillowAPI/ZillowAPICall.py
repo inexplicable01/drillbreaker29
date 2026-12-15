@@ -558,6 +558,45 @@ def SearchZillowHomesByLocation(location, status="Sold", soldInLast = "90_days",
     return houseresult
 
 
+def SearchZillowLandZpids(location):
+    """zpids of agent-listed land for sale in a location, with no size filter.
+
+    Land usually has no square footage, so SearchZillowHomesByLocation's size bands never return it.
+    The daily sync doesn't save land; this is only so land still on the market isn't re-checked
+    one zpid at a time as if it had disappeared.
+    """
+    url = "https://zllw-working-api.p.rapidapi.com/search/byaddress"
+    zpids = set()
+    page, pages = 1, 1
+    while page <= pages:
+        querystring = {
+            "location": f"{location}, WA",
+            "page": str(page),
+            "sortOrder": "Homes_for_you",
+            "listingStatus": "For_Sale",
+            "homeType": "Lots-Land",
+            "listingType": "By_Agent",
+            "listingTypeOptions": "Agent listed,New Construction,Fore-closures,Auctions",
+            "daysOnZillow": "Any",
+        }
+        try:
+            response = requests.get(url, headers=headers, params=querystring, timeout=60)
+            time.sleep(1.0)
+            result = response.json()
+        except Exception as e:
+            warn(f'Land search failed for {location}: {e}')
+            break
+        pages = result.get('pagesInfo', {}).get('totalPages', 0)
+        if page == 1 and result.get('resultsCount', {}).get('totalMatchingCount', 0) >= 1000:
+            warn(f'Land search for {location} hit the 1000-result cap; some land will be re-checked by zpid')
+        for search_result in result.get('searchResults', []):
+            zpid = normalize_brief_listing(search_result).get('zpid')
+            if zpid:
+                zpids.add(int(zpid))
+        page += 1
+    return zpids
+
+
 # def SearchZillowHomesByLocationbackup(location, status="recentlySold", doz=14, timeOnZillow=14):
 #     houseresult = []
 #     print(f'Searching {status} homes in location: {location}')

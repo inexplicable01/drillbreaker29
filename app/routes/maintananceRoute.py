@@ -14,7 +14,10 @@ from app.DBFunc.AIListingController import ailistingcontroller
 from app.ZillowAPI.ZillowAPICall import SearchZillowHomesByZone
 from app.ZillowAPI.ZillowDataProcessor import ListingLengthbyBriefListing, \
     loadPropertyDataFromBrief, ListingStatus
-from app.ZillowAPI.ZillowAPICall import SearchZillowByZPID, SearchZillowHomesFSBO, SearchZillowHomesByLocation
+from app.ZillowAPI.ZillowAPICall import SearchZillowByZPID, SearchZillowHomesFSBO, SearchZillowHomesByLocation, \
+    SearchZillowLandZpids
+from app.RouteModel.ListingSync import MAX_SQFT, sold_stats, for_sale_stats, pending_stats, sync_sold, \
+    sync_for_sale, sync_pendings, retire_stale_for_sale
 from datetime import datetime
 from app.RouteModel.BriefListingsVsApi import ZPIDinDBNotInAPI_FORSALE
 from app.config import RECENTLYSOLD, LIKELYSOLDWITHOUTAGENTS, OTHER, AUCTIONITEM, FOR_RENT
@@ -197,178 +200,33 @@ def checkCustomerTrackedListings():
 
 @maintanance_bp.route('/maintainSoldListings', methods=['PATCH'])
 def maintainSoldListings():
-    if request.method == 'PATCH':
-        zonepolygons = washingtonzonescontroller.load_zone_polygons()
-        try:
-            doz = int(request.form.get('doz'))
-            city = request.form.get('city')
-            # Zillow's sold window; longer only for one-time backfills of a new area
-            soldInLast = request.form.get('soldInLast', '90_days')
-            max_sqft=10000
-            # Track stats for email report
-            stats = {
-                'city': city,
-                'total_api_results': 0,
-                'new_sold': 0,
-                'pending_to_sold': 0,
-                'forsale_to_sold': 0,
-                'errors': 0,
-                'pending_to_sold_list': [],  # List of properties with addresses
-                'forsale_to_sold_list': []   # List of properties with addresses
-            }
+    zonepolygons = washingtonzonescontroller.load_zone_polygons()
+    try:
+        doz = int(request.form.get('doz'))
+        city = request.form.get('city')
+        # Zillow's sold window; longer only for one-time backfills of a new area
+        soldInLast = request.form.get('soldInLast', '90_days')
+        stats = sold_stats(city)
+        soldrawdata = SearchZillowHomesByLocation(city, status="Sold", soldInLast=soldInLast, max_sqft=MAX_SQFT)
+        stats['total_api_results'] = len(soldrawdata)
+        sync_sold(soldrawdata, lambda listing: city, stats, zonepolygons, doz=doz)
+        return jsonify({
+            'status': 'success',
+            'message': f'{city} sold listings updated successfully',
+            'stats': stats
+        }), 200
+    except Exception as e:
+        return jsonify({
+            'status': 'failure',
+            'message': 'Data gathering failed.',
+            'details': str(e)
+        }), 500
 
-            # Updating the Sold Properties
-            soldbrieflistingarr = []
-            soldrawdata = SearchZillowHomesByLocation(city, status="Sold", soldInLast=soldInLast, max_sqft = max_sqft)
-            stats['total_api_results'] = len(soldrawdata)
-
-            for briefhomedata in soldrawdata:
-                # Skip a single malformed API record instead of failing the whole search
-                try:
-                    soldbrieflistingarr.append(BriefListing.CreateBriefListing(briefhomedata, None, None, city))
-                except Exception as e:
-                    print(e, briefhomedata.get('zpid'), 'Skipping malformed listing')
-                    stats['errors'] += 1
-
-            solddb = brieflistingcontroller.SoldHomesinSearch_Neigh(search_neigh=city, days_ago=doz)
-            solddb_ids = [listing.zpid for listing in solddb]
-            newsoldbriefs = []
-
-            for ccc, brieflisting in enumerate(soldbrieflistingarr):
-                # if ccc>10:
-                #     break
-                if brieflisting.zpid in solddb_ids:
-                    continue
-                brieflistinginDB = brieflistingcontroller.get_listing_by_zpid(brieflisting.zpid)
-                if brieflistinginDB is not None:
-                    try:
-                        if brieflistinginDB.homeStatus == 'PENDING':
-                            print(brieflisting.__str__() + ' has changed from Pending to SOLD!!!')
-                            stats['pending_to_sold'] += 1
-                            stats['pending_to_sold_list'].append({
-                                'address': f"{brieflisting.streetAddress}, {brieflisting.city}",
-                                'zpid': brieflisting.zpid,
-                                'price': brieflisting.price
-                            })
-                        elif brieflistinginDB.homeStatus == 'FOR_SALE':
-                            print(brieflisting.__str__() + ' has changed from For sale to Sold!!!')
-                            stats['forsale_to_sold'] += 1
-                            stats['forsale_to_sold_list'].append({
-                                'address': f"{brieflisting.streetAddress}, {brieflisting.city}",
-                                'zpid': brieflisting.zpid,
-                                'price': brieflisting.price
-                            })
-
-                        brieflistinginDB.homeStatus = brieflisting.homeStatus
-                        brieflistinginDB.soldprice = brieflisting.price
-                        brieflistinginDB.price = brieflisting.price
-                        brieflistinginDB.soldtime = brieflisting.soldtime
-                        brieflistinginDB.getPropertyData()
-                        brieflistinginDB.search_neigh = city
-
-                        brieflistingcontroller.setZoneForBriefListing(brieflistinginDB, zonepolygons)
-                        if brieflistinginDB.NWMLS_id is None:
-                            print(brieflistinginDB)
-                        brieflistingcontroller.updateBriefListing(brieflistinginDB)
-                    except Exception as e:
-                        print(e, brieflisting, 'Error updating sold unit')
-                        stats['errors'] += 1
-                    continue
-
-                try:
-                    print(f"{ccc} out of {soldbrieflistingarr.__len__()}")
-                    brieflisting.getPropertyData()
-                    brieflistingcontroller.setZoneForBriefListing(brieflisting, zonepolygons)
-                    newsoldbriefs.append(brieflisting)
-                    stats['new_sold'] += 1
-
-                    if len(newsoldbriefs) > 100:
-                        brieflistingcontroller.SaveBriefListingArr(newsoldbriefs)
-                        newsoldbriefs = []
-                except Exception as e:
-                    print(e, brieflisting)
-                    stats['errors'] += 1
-
-            brieflistingcontroller.SaveBriefListingArr(newsoldbriefs)
-
-            return jsonify({
-                'status': 'success',
-                'message': f'{city} sold listings updated successfully',
-                'stats': stats
-            }), 200
-        except Exception as e:
-            return jsonify({
-                'status': 'failure',
-                'message': 'Data gathering failed.',
-                'details': str(e)
-            }), 500
 
 @maintanance_bp.route('/maintainPendingListings', methods=['PATCH'])
 def maintainPendingListings():
-    zonepolygons = washingtonzonescontroller.load_zone_polygons()
-    if request.method == 'PATCH':
-        city = request.form.get('city')
-
-        # Track stats for email report
-        stats = {
-            'city': city,
-            'total_pending_checked': 0,
-            'still_pending': 0,
-            'pending_to_forsale': 0,
-            'pending_to_sold': 0,
-            'errors': 0,
-            'pending_to_forsale_list': [],  # List of properties that went from pending back to for sale
-            'pending_to_sold_list': []      # List of properties that went from pending to sold
-        }
-
-        brieflistingpendingdb = brieflistingcontroller.getallPendings(city)
-        stats['total_pending_checked'] = len(brieflistingpendingdb)
-
-        for brieflistingdb in brieflistingpendingdb:
-            try:
-                propertydata = loadPropertyDataFromBrief(brieflistingdb)
-                brieflistingapi = BriefListing.CreateBriefListingFromPropertyData(propertydata, None, None, city)
-                status = propertydata['homeStatus']
-
-                if status == 'PENDING':
-                    print(brieflistingdb.__str__() + ' still pending.')
-                    stats['still_pending'] += 1
-                    continue
-
-                elif status == 'FOR_SALE':
-                    print(brieflistingdb.__str__() + ' has changed from Pending to For Sale!!!')
-                    stats['pending_to_forsale'] += 1
-                    stats['pending_to_forsale_list'].append({
-                        'address': f"{brieflistingdb.streetAddress}, {brieflistingdb.city}",
-                        'zpid': brieflistingdb.zpid,
-                        'price': brieflistingapi.price
-                    })
-
-                    brieflistingdb.homeStatus = status
-                    brieflistingdb.getPropertyData(propertydata)
-                    brieflistingdb.search_neigh = city
-                    brieflistingcontroller.updateBriefListing(brieflistingdb)
-                    continue
-
-                elif status == RECENTLYSOLD:
-                    stats['pending_to_sold'] += 1
-                    stats['pending_to_sold_list'].append({
-                        'address': f"{brieflistingdb.streetAddress}, {brieflistingdb.city}",
-                        'zpid': brieflistingdb.zpid,
-                        'price': brieflistingapi.price
-                    })
-
-                    brieflistingdb.homeStatus = status
-                    brieflistingdb.getPropertyData(propertydata)
-                    brieflistingdb.search_neigh = city
-                    listresults = ListingLengthbyBriefListing(propertydata)
-                    brieflistingdb.dateSold = listresults['solddate'].timestamp()
-                    brieflistingcontroller.updateBriefListing(brieflistingdb)
-
-            except Exception as e:
-                print(e, brieflistingdb)
-                stats['errors'] += 1
-
+    city = request.form.get('city')
+    stats = sync_pendings(brieflistingcontroller.getallPendings(city), pending_stats(city))
     return jsonify({
         'status': 'success',
         'message': f'{city} pending listings checked successfully',
@@ -379,121 +237,31 @@ def maintainPendingListings():
 @maintanance_bp.route('/maintainFORSALEListings', methods=['PATCH'])
 def maintainForSaleListings():
     zonepolygons = washingtonzonescontroller.load_zone_polygons()
-    if request.method == 'PATCH':
-        try:
-            doz = int(request.form.get('doz'))
-            city = request.form.get('city')
-            max_sqft=10000
-            # Track stats for email report
-            stats = {
-                'city': city,
-                'total_api_results': 0,
-                'new_for_sale': 0,
-                'price_changes': 0,
-                'mismanaged': 0,
-                'errors': 0,
-                'new_for_sale_list': [],    # List of new listings that came online
-                'price_changes_list': []     # List of listings with price changes
-            }
-
-            forsalebrieflistingarr = []
-            forsalerawdata = SearchZillowHomesByLocation(city, status="For_Sale", max_sqft=max_sqft)
-            stats['total_api_results'] = len(forsalerawdata)
-
-            for briefhomedata in forsalerawdata:
-                # Skip a single malformed API record instead of failing the whole search
-                try:
-                    forsalebrieflistingarr.append(BriefListing.CreateBriefListing(briefhomedata, None, None, city))
-                except Exception as e:
-                    print(e, briefhomedata.get('zpid'), 'Skipping malformed listing')
-                    stats['errors'] += 1
-
-            forsaleAPIbrief_dict = {listing.zpid: listing for listing in forsalebrieflistingarr}
-
-            count = 0
-            newsalebriefs = []
-            for_sale_DB = brieflistingcontroller.forSaleInSearchNeigh(city)
-            forsaledb_dict = {brieflist.zpid: brieflist for brieflist in for_sale_DB}
-            forsaledb_ids = forsaledb_dict.keys()
-
-            for api_zpid, brieflisting in forsaleAPIbrief_dict.items():
-                count += 1
-                print(count)
-                if api_zpid in forsaledb_ids:
-                    brieflistdb =forsaledb_dict[api_zpid]
-                    if brieflistdb.price != brieflisting.price:
-                        print(f"Price Change for {brieflistdb}")
-                        print(f"From {brieflistdb.price} to {brieflisting.price}")
-                        stats['price_changes'] += 1
-                        stats['price_changes_list'].append({
-                            'address': f"{brieflistdb.streetAddress}, {brieflistdb.city}",
-                            'zpid': brieflistdb.zpid,
-                            'old_price': brieflistdb.price,
-                            'new_price': brieflisting.price
-                        })
-
-                        brieflistdb.getPropertyData()
-                        brieflistdb.search_neigh = city
-                        brieflistdb.price = brieflisting.price
-                        brieflistdb.lpctime = datetime.now().timestamp()
-                        brieflistingcontroller.updateBriefListing(brieflistdb)
-                    continue
-
-                try:
-                    if brieflisting.homeType=='LOT':
-                        continue
-                    brieflisting.getPropertyData()
-                    brieflisting.search_neigh = city
-                    brieflistingcontroller.setZoneForBriefListing(brieflisting, zonepolygons)
-                    newsalebriefs.append(brieflisting)
-                    stats['new_for_sale'] += 1
-                    stats['new_for_sale_list'].append({
-                        'address': f"{brieflisting.streetAddress}, {brieflisting.city}",
-                        'zpid': brieflisting.zpid,
-                        'price': brieflisting.price
-                    })
-
-                    if len(newsalebriefs) > 10:
-                        brieflistingcontroller.SaveBriefListingArr(newsalebriefs)
-                        newsalebriefs = []
-                except Exception as e:
-                    print(e, brieflisting)
-                    stats['errors'] += 1
-
-            brieflistingcontroller.SaveBriefListingArr(newsalebriefs)
-            count =0
-            mismanageddict = {}
-            print(
-                "This Loop is going through whats in the database currently.   brieflisting is IN the database as a FOR_SALE")
-            for brieflisting in for_sale_DB:
-                count += 1
-                print(count)
-                if brieflisting.zpid in forsaleAPIbrief_dict.keys():
-                    #If zpid is in the array from the API, then move on , this was dealt with above already
-                    continue
-                elif brieflisting.livingArea > max_sqft:
-                    print('delete me 32332')
-                    continue
-                elif brieflisting.waybercomments in ["FSBO-Online.com", "Auction.com 2", AUCTIONITEM]:
-                    print(f'WayberComments exclude this {brieflisting}, cause of {brieflisting.waybercomments}')
-                    continue
-                else:
-                    # Check if the missing ones with to pending or SOLD.  the mismanageddict is the dict of brieflistings that I can't find via the API call, even though I expect it to be there.
-                    mismanageddict = ZPIDinDBNotInAPI_FORSALE(brieflisting.zpid, doz, mismanageddict)
-
-            stats['mismanaged'] = len(mismanageddict)
-
-            return jsonify({
-                'status': 'success',
-                'message': f'{city} for-sale listings updated successfully',
-                'stats': stats
-            }), 200
-        except Exception as e:
-            return jsonify({
-                'status': 'failure',
-                'message': 'Data gathering failed.',
-                'details': str(e)
-            }), 500
+    try:
+        doz = int(request.form.get('doz'))
+        city = request.form.get('city')
+        stats = for_sale_stats(city)
+        forsalerawdata = SearchZillowHomesByLocation(city, status="For_Sale", max_sqft=MAX_SQFT)
+        stats['total_api_results'] = len(forsalerawdata)
+        # Read before this run saves new listings
+        candidates = brieflistingcontroller.forSaleInSearchNeigh(city)
+        on_zillow = sync_for_sale(forsalerawdata, lambda listing: city, stats, zonepolygons)
+        on_zillow |= SearchZillowLandZpids(city)
+        # Capped so a backlog of stale rows can't push the request past the web worker's 300 s limit;
+        # the rest are picked up on later runs
+        max_rechecks = int(request.form.get('max_rechecks', 40))
+        retire_stale_for_sale(candidates, on_zillow, stats, doz=doz, max_rechecks=max_rechecks)
+        return jsonify({
+            'status': 'success',
+            'message': f'{city} for-sale listings updated successfully',
+            'stats': stats
+        }), 200
+    except Exception as e:
+        return jsonify({
+            'status': 'failure',
+            'message': 'Data gathering failed.',
+            'details': str(e)
+        }), 500
 
 
 @maintanance_bp.route('/maintainSoldListingsByZone', methods=['PATCH'])
@@ -1172,3 +940,27 @@ def repairBriefListing():
             'message': f'Repair failed: {str(e)}',
             'zpid': zpid if 'zpid' in locals() else None
         }), 500
+
+
+from app.RouteModel.MarketTrends import compute_market_trends, market_read
+
+
+@maintanance_bp.route('/marketTrends', methods=['POST'])
+def marketTrends():
+    """Trends for the daily county email: ?county=King&county=Pierce...
+    Body (optional JSON) {"run_summary": {...}} is passed to the market read;
+    ?narrative=0 skips the Claude call."""
+    counties = request.args.getlist('county')
+    if not counties:
+        return jsonify({'status': 'failure', 'message': 'county is required'}), 400
+    trends = compute_market_trends(counties)
+    body = request.get_json(silent=True) or {}
+    # Months of supply from the run's active listings and the last 30 days of sales
+    for county, t in (body.get('run_summary') or {}).items():
+        sold = trends['counties'].get(county, {}).get('last_30d', {}).get('sold')
+        if sold and t.get('active_listings'):
+            t['months_of_supply'] = round(t['active_listings'] / sold, 1)
+    narrative = None
+    if request.args.get('narrative', '1') != '0':
+        narrative = market_read(trends, body.get('run_summary'))
+    return jsonify({'status': 'success', 'trends': trends, 'narrative': narrative}), 200

@@ -1,8 +1,19 @@
+"""Daily market update for King, Snohomish, Skagit and Pierce: sold, for-sale and pending listings, then the email.
+
+Default (--mode county): searches Zillow a whole county at a time, in-process. This catches homes outside
+city limits that use a city's mailing address and towns that aren't on the city list. It needs the app's
+virtualenv and database, so run it on the server from the project folder:
+    ~/.virtualenvs/breakervenv/bin/python Tasks_Update3Counties.py --base prod
+--mode city keeps the old city-by-city HTTP calls to the maintenance endpoints.
+--base only picks where the zone stats, market trends and email requests go.
+"""
 import requests
 from datetime import datetime
 import sys
 import os
 import argparse
+
+HERE = os.path.dirname(os.path.abspath(__file__))
 
 parser = argparse.ArgumentParser()
 parser.add_argument(
@@ -10,6 +21,23 @@ parser.add_argument(
     choices=["local", "prod"],
     default="local",
     help="Which base URL to use: 'local' or 'prod' (default: local)",
+)
+parser.add_argument(
+    "--county",
+    action="append",
+    help="Only update these counties (repeatable); default is all four",
+)
+parser.add_argument(
+    "--mode",
+    choices=["county", "city"],
+    default="county",
+    help="county: whole-county searches in-process (default); city: the old per-city HTTP calls",
+)
+parser.add_argument(
+    "--max-rechecks",
+    type=int,
+    default=600,
+    help="County mode: most stale for-sale listings to re-check one by one in a run (default 600)",
 )
 
 args = parser.parse_args()
@@ -21,146 +49,211 @@ else:  # "prod"
 
 
 getcitylisturl = base + "maintanance/getCityList"
-url3 = base + "maintanance/listingscheck"
 getsoldlistingsurl = base + "maintanance/maintainSoldListings"
 getforsalelistingsurl = base + "maintanance/maintainFORSALEListings"
 getpendinglistingsurl = base + "maintanance/maintainPendingListings"
-# url3 = f"https://www.drillbreaker29.com/maintanance/listingscheck"
-urlfsbo = f"{base}maintanance/fsbo"
-urlopen = f"{base}maintanance/updateopenhouse"
+markettrendsurl = base + "maintanance/marketTrends"
 
 # Pierce added 2026-11: wayber_erp seller leads in Puyallup/Graham had no
 # recent comps on the weekly cadence
-params = [("county", "King"), ("county", "Snohomish"), ("county", "Skagit"), ("county", "Pierce")]
-payload = {}
-headers = {}
+COUNTIES = args.county or ["King", "Snohomish", "Skagit", "Pierce"]
 
-# Exit early if not Monday or Thursday
-# if datetime.today().weekday() not in [0, 3]:
-#     print("Not Monday or Thursday. Exiting script.")
-#     sys.exit()
 
-response = requests.request("GET", getcitylisturl,  params=params, headers=headers, data=payload)
+def call(url, city, doz):
+    """One maintenance step for a city: its stats, or an error string."""
+    try:
+        res = requests.request("PATCH", url, data={'doz': str(doz), 'city': city}, timeout=3600)
+        body = res.json() if res.headers.get('content-type', '').startswith('application/json') else {}
+        if res.status_code != 200 or body.get('status') == 'failure':
+            return None, f"HTTP {res.status_code} {body.get('message', '')}".strip()
+        return body.get('stats', {}), None
+    except Exception as e:
+        return None, str(e)[:200]
 
-# Collect all stats from updates
-all_stats = {
-    'cities_processed': [],
-    'total_sold_updates': 0,
-    'total_pending_updates': 0,
-    'total_forsale_updates': 0,
-    'sold_details': [],
-    'pending_details': [],
-    'forsale_details': []
-}
 
-for i, city in enumerate(response.json()["cities"]):
-    # if city != "Seattle":
-    #     continue
-    print(f"\n{'='*60}")
-    print(f"Processing {city}")
-    print(f"{'='*60}")
+# What the email needs from the run, per county
+run = {}
+failures = []           # "Puyallup sold: HTTP 500 ..."
+price_cuts = []         # biggest price drops among active listings today
+back_on_market = []     # pending -> for sale
+stale_line = None       # county mode: how the stale re-check went
 
-    all_stats['cities_processed'].append(city)
-    files = []
-    headers = {}
 
-    # Update Sold Listings
-    payload = {'doz': '90', 'city': city}
-    sold_res = requests.request("PATCH", getsoldlistingsurl, headers=headers, data=payload, files=files)
-    print(f"Sold response: {sold_res.status_code}")
+def new_totals(areas):
+    return {'cities': areas, 'new_sold': 0, 'new_listings': 0, 'price_changes': 0,
+            'back_on_market': 0, 'active_listings': 0, 'record_errors': 0}
 
-    if sold_res.status_code == 200:
-        sold_data = sold_res.json()
-        if 'stats' in sold_data:
-            all_stats['sold_details'].append(sold_data['stats'])
-            all_stats['total_sold_updates'] += sold_data['stats'].get('new_sold', 0)
 
-    # Update For Sale Listings
-    payload = {'doz': '180', 'city': city}
-    forsale_res = requests.request("PATCH", getforsalelistingsurl, headers=headers, data=payload, files=files)
-    print(f"For Sale response: {forsale_res.status_code}")
+def add_sold(totals, sold):
+    totals['new_sold'] += sold.get('new_sold', 0) + sold.get('pending_to_sold', 0) + sold.get('forsale_to_sold', 0)
+    totals['record_errors'] += sold.get('errors', 0)
 
-    if forsale_res.status_code == 200:
-        forsale_data = forsale_res.json()
-        if 'stats' in forsale_data:
-            all_stats['forsale_details'].append(forsale_data['stats'])
-            all_stats['total_forsale_updates'] += forsale_data['stats'].get('new_for_sale', 0)
 
-    # Update Pending Listings
-    payload = {'doz': '60', 'city': city}
-    pending_res = requests.request("PATCH", getpendinglistingsurl, headers=headers, data=payload, files=files)
-    print(f"Pending response: {pending_res.status_code}")
+def add_for_sale(totals, forsale, county):
+    totals['active_listings'] += forsale.get('total_api_results', 0)
+    totals['new_listings'] += forsale.get('new_for_sale', 0)
+    totals['price_changes'] += forsale.get('price_changes', 0)
+    totals['record_errors'] += forsale.get('errors', 0)
+    for p in forsale.get('price_changes_list', []):
+        if p.get('old_price') and p.get('new_price') and p['new_price'] < p['old_price']:
+            price_cuts.append(dict(p, county=county, drop=p['old_price'] - p['new_price']))
 
-    if pending_res.status_code == 200:
-        pending_data = pending_res.json()
-        if 'stats' in pending_data:
-            all_stats['pending_details'].append(pending_data['stats'])
-            all_stats['total_pending_updates'] += pending_data['stats'].get('pending_to_sold', 0) + pending_data['stats'].get('pending_to_forsale', 0)
 
-# Update zone stats
-payload = {}
-response = requests.request("POST", base+"zonestats/update", headers=headers, data=payload)
+def add_pending(totals, pending, county):
+    totals['back_on_market'] += pending.get('pending_to_forsale', 0)
+    totals['record_errors'] += pending.get('errors', 0)
+    for p in pending.get('pending_to_forsale_list', []):
+        back_on_market.append(dict(p, county=county))
 
-# Build comprehensive email message
-email_message = "4 County Update Summary (King, Snohomish, Skagit, Pierce)\n"
-email_message += "=" * 60 + "\n\n"
 
-for city_stats in all_stats['sold_details']:
-    email_message += f"\n{city_stats['city']} - SOLD LISTINGS:\n"
-    email_message += f"  Total API Results: {city_stats['total_api_results']}\n"
-    email_message += f"  New Sold: {city_stats['new_sold']}\n"
-    email_message += f"  Pending → Sold: {city_stats['pending_to_sold']}\n"
-    email_message += f"  For Sale → Sold: {city_stats['forsale_to_sold']}\n"
+if args.mode == "county":
+    os.chdir(HERE)  # the app reads .env from the working folder
+    sys.path.insert(0, HERE)
+    from app import create_app
+    from app.RouteModel.ListingSync import county_listing_sync
 
-    if city_stats['pending_to_sold_list']:
-        email_message += f"\n  Properties that went Pending → Sold:\n"
-        for prop in city_stats['pending_to_sold_list'][:10]:  # Limit to first 10
-            email_message += f"    - {prop['address']} (${prop['price']:,})\n"
+    app, _tunnel = create_app()
+    with app.app_context():
+        result = county_listing_sync(COUNTIES, max_rechecks=args.max_rechecks)
+    failures += result['_failures']
+    for county in COUNTIES:
+        r = result[county]
+        totals = new_totals(None)
+        add_sold(totals, r.get('sold', {}))
+        add_for_sale(totals, r.get('for_sale', {}), county)
+        add_pending(totals, r.get('pending', {}), county)
+        run[county] = totals
+    s = result['_stale']
+    stale_line = (f"Stale re-check: {s['rechecked']} for-sale listings no longer in the search re-checked"
+                  + (f", {s['recheck_deferred']} left for later runs" if s['recheck_deferred'] else ""))
+else:
+    for county in COUNTIES:
+        cities = requests.get(getcitylisturl, params=[("county", county)]).json()["cities"]
+        totals = new_totals(len(cities))
+        for city in cities:
+            print(f"\n{'=' * 60}\nProcessing {county}: {city}\n{'=' * 60}")
 
-    if city_stats['forsale_to_sold_list']:
-        email_message += f"\n  Properties that went For Sale → Sold:\n"
-        for prop in city_stats['forsale_to_sold_list'][:10]:  # Limit to first 10
-            email_message += f"    - {prop['address']} (${prop['price']:,})\n"
+            sold, err = call(getsoldlistingsurl, city, 90)
+            if err:
+                failures.append(f"{city} sold: {err}")
+            else:
+                add_sold(totals, sold)
 
-for city_stats in all_stats['pending_details']:
-    email_message += f"\n{city_stats['city']} - PENDING LISTINGS:\n"
-    email_message += f"  Total Checked: {city_stats['total_pending_checked']}\n"
-    email_message += f"  Still Pending: {city_stats['still_pending']}\n"
-    email_message += f"  Pending → For Sale: {city_stats['pending_to_forsale']}\n"
-    email_message += f"  Pending → Sold: {city_stats['pending_to_sold']}\n"
+            forsale, err = call(getforsalelistingsurl, city, 180)
+            if err:
+                failures.append(f"{city} for sale: {err}")
+            else:
+                add_for_sale(totals, forsale, county)
 
-    if city_stats['pending_to_forsale_list']:
-        email_message += f"\n  Properties that went back For Sale:\n"
-        for prop in city_stats['pending_to_forsale_list'][:10]:
-            email_message += f"    - {prop['address']} (${prop['price']:,})\n"
+            pending, err = call(getpendinglistingsurl, city, 60)
+            if err:
+                failures.append(f"{city} pending: {err}")
+            else:
+                add_pending(totals, pending, county)
+        run[county] = totals
 
-for city_stats in all_stats['forsale_details']:
-    email_message += f"\n{city_stats['city']} - FOR SALE LISTINGS:\n"
-    email_message += f"  Total API Results: {city_stats['total_api_results']}\n"
-    email_message += f"  New Listings: {city_stats['new_for_sale']}\n"
-    email_message += f"  Price Changes: {city_stats['price_changes']}\n"
-    email_message += f"  Mismanaged: {city_stats['mismanaged']}\n"
+requests.request("POST", base + "zonestats/update")
 
-    if city_stats['new_for_sale_list']:
-        email_message += f"\n  New listings that came online:\n"
-        for prop in city_stats['new_for_sale_list'][:10]:
-            email_message += f"    - {prop['address']} (${prop['price']:,})\n"
+# Trends and the market read (the endpoint adds months of supply from active_listings)
+trends, narrative = None, None
+try:
+    res = requests.post(markettrendsurl, params=[("county", c) for c in COUNTIES], json={'run_summary': run}, timeout=600)
+    data = res.json()
+    trends, narrative = data.get('trends'), data.get('narrative')
+except Exception as e:
+    failures.append(f"market trends: {str(e)[:200]}")
 
-    if city_stats['price_changes_list']:
-        email_message += f"\n  Price changes:\n"
-        for prop in city_stats['price_changes_list'][:10]:
-            email_message += f"    - {prop['address']}: ${prop['old_price']:,} → ${prop['new_price']:,}\n"
 
-email_message += f"\n\n{'='*60}\n"
-email_message += f"TOTALS:\n"
-email_message += f"  Cities Processed: {', '.join(all_stats['cities_processed'])}\n"
-email_message += f"  Total New Sold: {all_stats['total_sold_updates']}\n"
-email_message += f"  Total For Sale: {all_stats['total_forsale_updates']}\n"
-email_message += f"  Total Pending Changes: {all_stats['total_pending_updates']}\n"
+# ---------------------------------------------------------------- the email
 
+def money(n):
+    if n is None:
+        return "n/a"
+    return f"${n / 1e6:.2f}M" if n >= 1e6 else f"${round(n / 1000)}k"
+
+
+def pct(x, digits=0):
+    return "n/a" if x is None else f"{x * 100:.{digits}f}%"
+
+
+def days(x):
+    return "n/a" if x is None else f"{x:.0f}"
+
+
+def change(cur, prev):
+    if not cur or not prev:
+        return ""
+    d = (cur - prev) / prev
+    return f" ({'+' if d >= 0 else ''}{d * 100:.0f}%)"
+
+
+now = datetime.now()
+today = f"{now:%b} {now.day}"
+total_sold = sum(t['new_sold'] for t in run.values())
+total_new = sum(t['new_listings'] for t in run.values())
+total_changes = sum(t['price_changes'] for t in run.values())
+subject = f"Market update {today}: {total_sold} sold, {total_new} new, {total_changes} price changes"
+if failures:
+    subject = f"[{len(failures)} failed] " + subject
+
+lines = [subject]
+
+if failures:
+    lines += ["", "PROBLEMS"] + [f"• {f}" for f in failures]
+
+if narrative:
+    lines += ["", "MARKET READ"] + narrative.splitlines()
+
+if trends:
+    end = datetime.strptime(trends['window_end'], '%Y-%m-%d')
+    lines += ["", f"30 DAYS TO {end:%b} {end.day} VS THE 30 BEFORE (houses, townhomes, condos; the last week is left out, sales post late)"]
+    for county in COUNTIES:
+        c = trends['counties'].get(county)
+        if not c:
+            continue
+        cur, prev = c['last_30d'], c['prior_30d']
+        t = run.get(county, {})
+        mos = (t.get('active_listings', 0) / cur['sold']) if cur['sold'] else None
+        lines.append(
+            f"{county}: {cur['sold']:,} sold{change(cur['sold'], prev['sold'])} · median {money(cur['median_price'])}{change(cur['median_price'], prev['median_price'])}"
+            f" · {pct(cur['sale_to_list'], 1)} of list (was {pct(prev['sale_to_list'], 1)}) · {pct(cur['pct_over_asking'])} over asking"
+            f" · {days(cur['days_to_pending'])} days to pending (was {days(prev['days_to_pending'])})"
+        )
+        lines.append(
+            f"    Now: {t.get('active_listings', 0):,} active · {mos:.1f} months of supply" if mos is not None
+            else f"    Now: {t.get('active_listings', 0):,} active"
+        )
+
+    cities = [c for c in trends['cities'] if c['sale_to_list']]
+    if len(cities) >= 6:
+        hot = sorted(cities, key=lambda c: -c['sale_to_list'])[:3]
+        cool = sorted(cities, key=lambda c: c['sale_to_list'])[:3]
+        fmt = lambda c: f"{c['city']} {pct(c['sale_to_list'], 1)} of list, {days(c['days_to_pending'])} days ({c['sold']} sales)"
+        lines += ["", "HOTTEST: " + "; ".join(fmt(c) for c in hot), "COOLEST: " + "; ".join(fmt(c) for c in cool)]
+
+lines += ["", "TODAY'S RUN"]
+for county in COUNTIES:
+    t = run[county]
+    area = "" if t['cities'] is None else f" ({t['cities']} {'city' if t['cities'] == 1 else 'cities'})"
+    lines.append(f"{county}{area}: {t['new_sold']} sold · {t['new_listings']} new listings · "
+                 f"{t['price_changes']} price changes · {t['back_on_market']} back on market"
+                 + (f" · {t['record_errors']} records skipped" if t['record_errors'] else ""))
+
+if stale_line:
+    lines.append(stale_line)
+
+if price_cuts:
+    top = sorted(price_cuts, key=lambda p: -p['drop'] / p['old_price'])[:5]
+    lines += ["", "BIGGEST PRICE CUTS"] + [
+        f"• {p['address']}: {money(p['old_price'])} → {money(p['new_price'])} (-{p['drop'] / p['old_price'] * 100:.0f}%)" for p in top]
+
+if back_on_market:
+    lines += ["", "BACK ON THE MARKET"] + [f"• {p['address']} ({money(p.get('price'))})" for p in back_on_market[:8]]
+    if len(back_on_market) > 8:
+        lines.append(f"  and {len(back_on_market) - 8} more")
+
+email_message = "\n".join(lines)
 url_health = f"{base}email/email_healthcheck"
-payload = {'message': email_message}
-response = requests.post(url_health, headers=headers, json=payload)
+response = requests.post(url_health, json={'message': email_message})
 print(f"\nEmail sent: {response.status_code}")
 print(email_message)
-
