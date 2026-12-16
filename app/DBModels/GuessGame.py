@@ -1,7 +1,12 @@
 import json
-from datetime import datetime
+from datetime import datetime, time, timedelta
 
+import pytz
+
+from app.config import GuessGameConfig
 from app.extensions import db
+
+PACIFIC = pytz.timezone('America/Los_Angeles')
 
 
 class GameListing(db.Model):
@@ -45,8 +50,15 @@ class GameListing(db.Model):
             return []
 
     @property
+    def closes_at(self):
+        """Guessing deadline, 11:59 PM Pacific. With its offset, so the date reads as the local closing day."""
+        started = pytz.utc.localize(self.created_at).astimezone(PACIFIC).date()
+        return PACIFIC.localize(datetime.combine(started + timedelta(days=GuessGameConfig.ROUND_DAYS), time(23, 59, 59)))
+
+    @property
     def is_open(self):
-        return self.status == 'open'
+        """Taking guesses. status stays 'open' after the deadline, until the home sells or the round expires."""
+        return self.status == 'open' and datetime.now(pytz.utc) <= self.closes_at
 
     def days_pending(self, today=None):
         if not self.pending_date:

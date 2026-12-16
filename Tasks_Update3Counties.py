@@ -2,18 +2,27 @@
 
 Default (--mode county): searches Zillow a whole county at a time, in-process. This catches homes outside
 city limits that use a city's mailing address and towns that aren't on the city list. It needs the app's
-virtualenv and database, so run it on the server from the project folder:
-    ~/.virtualenvs/breakervenv/bin/python Tasks_Update3Counties.py --base prod
+virtualenv and database, so run it on the server (it switches to the virtualenv itself):
+    python3 ~/drillbreaker29/Tasks_Update3Counties.py --base prod
 --mode city keeps the old city-by-city HTTP calls to the maintenance endpoints.
 --base only picks where the zone stats, market trends and email requests go.
 """
-import requests
-from datetime import datetime
-import sys
 import os
-import argparse
+import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+# The server's default Pythons can't load the app, so switch to its virtualenv whatever the scheduled task uses
+VENV = os.path.expanduser('~/.virtualenvs/breakervenv')
+VENV_PYTHON = os.path.join(VENV, 'bin', 'python')
+if os.path.exists(VENV_PYTHON) and os.path.realpath(sys.prefix) != os.path.realpath(VENV):
+    print(f"Relaunching with {VENV_PYTHON}", flush=True)
+    os.execv(VENV_PYTHON, [VENV_PYTHON, os.path.abspath(__file__)] + sys.argv[1:])
+
+import argparse
+from datetime import datetime
+
+import requests
 
 parser = argparse.ArgumentParser()
 parser.add_argument(

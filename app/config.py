@@ -136,6 +136,8 @@ class GuessGameConfig(object):
     # How often new homes are picked: 'daily' or 'weekly' (weekly picks on GAME_WEEKDAY, 0=Monday)
     GAME_FREQUENCY = os.getenv('GAME_FREQUENCY', 'daily')
     GAME_WEEKDAY = int(os.getenv('GAME_WEEKDAY', '0'))
+    # Guessing closes at 11:59 PM Pacific this many days after the round starts (Monday to Monday)
+    ROUND_DAYS = int(os.getenv('GAME_ROUND_DAYS', '7'))
     MIN_DAYS_PENDING = int(os.getenv('GAME_MIN_DAYS_PENDING', '14'))
     # Wayber price model retrains when its newest version is this old (runs inside the daily task)
     WAYBER_RETRAIN_DAYS = int(os.getenv('WAYBER_RETRAIN_DAYS', '7'))

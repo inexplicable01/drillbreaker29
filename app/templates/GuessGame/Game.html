@@ -134,10 +134,10 @@
         </div>
     {% endif %}
 
-    {% if listing.status == 'open' %}
+    {% if listing.is_open %}
         <div class="card">
             <h2 style="margin:0 0 4px;font-size:20px">Lock in your official guess</h2>
-            <div style="color:var(--muted);font-size:14px">The closest guess to the final sale price wins. One guess per email.
+            <div style="color:var(--muted);font-size:14px">The closest guess to the final sale price wins. One guess per email. Guessing closes {{ listing.closes_at.strftime('%A, %B') }} {{ listing.closes_at.day }} at 11:59 PM Pacific.
                 {% if guess_count %}{{ guess_count }} guess{{ 'es' if guess_count != 1 }} so far.{% endif %}</div>
             <form id="guess-form" novalidate>
                 <label for="guess">Your guess for the sale price</label>
@@ -148,7 +148,7 @@
                 <input id="name" name="name" autocomplete="name" required>
                 <div class="field-error" data-for="name"></div>
 
-                <label for="email">Email <span class="opt">(we&rsquo;ll email you if you win)</span></label>
+                <label for="email">Email <span class="opt">(we&rsquo;ll email you the result)</span></label>
                 <input id="email" name="email" type="email" autocomplete="email" required>
                 <div class="field-error" data-for="email"></div>
 

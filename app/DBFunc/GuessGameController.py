@@ -2,6 +2,7 @@ import json
 import re
 import traceback
 from datetime import datetime, timedelta
+from html import escape
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -151,7 +152,7 @@ class GuessGameController():
 
     def submit_guess(self, listing, data):
         """Returns (http_status, payload dict)."""
-        if listing.status != 'open':
+        if not listing.is_open:
             return 409, {'ok': False, 'error': 'Guessing is closed for this home.'}
 
         name = str(data.get('name') or data.get('first_name') or '').strip()
@@ -416,6 +417,9 @@ class GuessGameController():
                 db.session.commit()
                 expired += 1
                 print_and_log(f"[GuessGame] expired {listing.address}")
+                if GC.NOTIFY_ENTRANTS:
+                    for g in listing.guesses.all():
+                        send_email(f"No result for {listing.address}", g.email, self.expired_email_html(listing, g))
             else:
                 db.session.commit()
         return checked, scored, expired
@@ -460,7 +464,9 @@ class GuessGameController():
         return GC.GAME_PAGE_URL.format(id=listing.id)
 
     def open_listings(self):
-        return GameListing.query.filter_by(status='open').order_by(GameListing.created_at.desc()).all()
+        """Rounds taking guesses now; unsold rounds past their deadline are left out."""
+        rounds = GameListing.query.filter_by(status='open').order_by(GameListing.created_at.desc()).all()
+        return [r for r in rounds if r.is_open]
 
     def public_dict(self, listing):
         """What wayber.ai may show publicly: no entrant data beyond the count."""
@@ -486,7 +492,8 @@ class GuessGameController():
             'beat_wayber_count': self.beat_count(listing, listing.wayber_guess) if listing.status == 'sold' else None,
             'final_price': listing.final_price if listing.status == 'sold' else None,
             'sold_date': listing.sold_date.isoformat() if listing.sold_date else None,
-            'accepting_guesses': listing.status == 'open',
+            'accepting_guesses': listing.is_open,
+            'closes_at': listing.closes_at.isoformat(),
             'game_url': self.game_url(listing),
             'created_at': listing.created_at.isoformat() + 'Z',
         }
@@ -692,14 +699,26 @@ class GuessGameController():
             parts.append(f"{name} guessed {_money(value)}. {verdict}")
         return f"<p>{' '.join(parts)}</p>" if parts else ''
 
-    def entrant_email_html(self, listing, guess, winner, total):
+    @staticmethod
+    def expired_email_html(listing, guess):
         return f"""<div style='font-family:Arial,sans-serif;max-width:600px'>
-<p>Hi {guess.name},</p>
+<p>Hi {escape(guess.name)},</p>
+<p>You guessed {_money(guess.guessed_price)} for <b>{listing.address}</b>. We haven't seen a recorded sale for this home
+after {GC.EXPIRE_AFTER_DAYS} days, so we've closed the round without a winner.</p>
+<p>Thanks for playing!</p>
+<p>Wayber Team</p></div>"""
+
+    def entrant_email_html(self, listing, guess, winner, total):
+        # The sales pitch only goes to players who opted in to marketing
+        pitch = ("<p>Thinking about buying or selling? Wayber helps Washington buyers and sellers keep more of their money. "
+                 "Just reply to this email to talk with us.</p>") if guess.marketing_optin else ''
+        return f"""<div style='font-family:Arial,sans-serif;max-width:600px'>
+<p>Hi {escape(guess.name)},</p>
 <p>The results are in for <b>{listing.address}</b>. It sold for <b>{_money(listing.final_price)}</b>.</p>
 <p>Your guess was {_money(guess.guessed_price)}, off by {_money(guess.error)}. You placed #{guess.rank} of {total}.
 {'<b>You won!</b> We&#39;ll be in touch shortly.' if guess.id == winner.id else f'The closest guess was {_money(winner.guessed_price)}.'}</p>
 {self._entrant_house_html(listing, guess)}
-<p>Thinking about buying or selling? Wayber helps Washington buyers and sellers keep more of their money. Just reply to this email to talk with us.</p>
+{pitch}
 <p>Watch for the next round on Instagram!</p>
 <p>Wayber Team</p></div>"""
 
