@@ -15,8 +15,9 @@ from app.DBFunc.WashingtonCitiesController import WashingtonCities
 from app.DBFunc.WashingtonZonesController import washingtonzonescontroller
 from app.DBModels.BriefListing import BriefListing
 from app.RouteModel.BriefListingsVsApi import ZPIDinDBNotInAPI_FORSALE
+from app.RouteModel.MarketTrends import HOME_TYPES
 from app.ZillowAPI.ZillowAPICall import SearchZillowHomesByLocation, SearchZillowLandZpids
-from app.ZillowAPI.ZillowDataProcessor import ListingLengthbyBriefListing, loadPropertyDataFromBrief
+from app.ZillowAPI.ZillowDataProcessor import ListingLengthbyBriefListing, loadPropertyDataFromBrief, sold_timestamp
 from app.config import Config, SW, RECENTLYSOLD, FOR_SALE, PENDING, AUCTIONITEM
 
 MAX_SQFT = 10000
@@ -33,7 +34,7 @@ def sold_stats(city):
 
 
 def for_sale_stats(city):
-    return {'city': city, 'total_api_results': 0, 'new_for_sale': 0, 'price_changes': 0, 'mismanaged': 0,
+    return {'city': city, 'total_api_results': 0, 'active_homes': 0, 'new_for_sale': 0, 'price_changes': 0, 'mismanaged': 0,
             'rechecked': 0, 'recheck_deferred': 0, 'errors': 0, 'new_for_sale_list': [], 'price_changes_list': []}
 
 
@@ -126,6 +127,8 @@ def sync_for_sale(raw, search_neigh, stats, zonepolygons):
     """Add new for-sale listings and record price changes. Returns the zpids the search found."""
     listings = to_brief_listings(raw, search_neigh, stats)
     api = {listing.zpid: listing for listing in listings}
+    # The same home types the trends count as sales, so months of supply compares like with like
+    stats['active_homes'] += sum(1 for listing in api.values() if listing.homeType in HOME_TYPES)
     # Matched by zpid, so a listing filed under a neighbouring city isn't treated as new
     for_sale_db = rows_by_zpid(api.keys(), status=FOR_SALE)
     new_listings = []
@@ -139,7 +142,8 @@ def sync_for_sale(raw, search_neigh, stats, zonepolygons):
                 print(f"From {row.price} to {listing.price}")
                 stats['price_changes'] += 1
                 stats['price_changes_list'].append({'address': f"{row.streetAddress}, {row.city}", 'zpid': row.zpid,
-                                                    'old_price': row.price, 'new_price': listing.price})
+                                                    'old_price': row.price, 'new_price': listing.price,
+                                                    'is_land': SW.LOT in (row.homeType, listing.homeType)})
                 row.getPropertyData()
                 row.search_neigh = listing.search_neigh
                 row.price = listing.price
@@ -220,7 +224,8 @@ def sync_pendings(rows, stats):
                 row.homeStatus = status
                 row.getPropertyData(propertydata)
                 listresults = ListingLengthbyBriefListing(propertydata)
-                row.dateSold = listresults['solddate'].timestamp()
+                row.soldtime = sold_timestamp(propertydata, listresults)
+                row.dateSold = row.soldtime
                 brieflistingcontroller.updateBriefListing(row)
         except Exception as e:
             print(e, row)

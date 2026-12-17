@@ -185,6 +185,19 @@ def ListingLengthbyBriefListing(propertydata):
                     }
 
 
+def sold_timestamp(propertydata, listresults):
+    """When the home sold, in unix seconds (BriefListing.soldtime), or None if Zillow has no sale date.
+
+    listresults only has a solddate when the history shows the listing too, so fall back to the latest sale."""
+    solddate = listresults['solddate']
+    if solddate is None:
+        dates = [e['date'] for e in propertydata.get(PRICEHISTORY) or [] if e.get('event') == 'Sold' and e.get('date')]
+        if not dates:
+            return None
+        solddate = datetime.strptime(max(dates), "%Y-%m-%d")
+    return int(solddate.timestamp())
+
+
 def date_difference(date1: str, date2: str) -> int:
     # Define the date format
     date_format = "%Y-%m-%d"

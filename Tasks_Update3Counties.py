@@ -99,11 +99,13 @@ def add_sold(totals, sold):
 
 
 def add_for_sale(totals, forsale, county):
-    totals['active_listings'] += forsale.get('total_api_results', 0)
+    totals['active_listings'] += forsale.get('active_homes', 0)  # houses, townhomes, condos
     totals['new_listings'] += forsale.get('new_for_sale', 0)
     totals['price_changes'] += forsale.get('price_changes', 0)
     totals['record_errors'] += forsale.get('errors', 0)
     for p in forsale.get('price_changes_list', []):
+        if p.get('is_land'):
+            continue
         if p.get('old_price') and p.get('new_price') and p['new_price'] < p['old_price']:
             price_cuts.append(dict(p, county=county, drop=p['old_price'] - p['new_price']))
 
@@ -229,8 +231,8 @@ if trends:
             f" · {days(cur['days_to_pending'])} days to pending (was {days(prev['days_to_pending'])})"
         )
         lines.append(
-            f"    Now: {t.get('active_listings', 0):,} active · {mos:.1f} months of supply" if mos is not None
-            else f"    Now: {t.get('active_listings', 0):,} active"
+            f"    Now: {t.get('active_listings', 0):,} active homes · {mos:.1f} months of supply" if mos is not None
+            else f"    Now: {t.get('active_listings', 0):,} active homes"
         )
 
     cities = [c for c in trends['cities'] if c['sale_to_list']]

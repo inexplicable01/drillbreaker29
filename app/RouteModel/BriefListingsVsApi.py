@@ -2,7 +2,7 @@ from app.DBFunc.BriefListingController import brieflistingcontroller
 from app.DBFunc.CustomerZpidController import customerzpidcontroller
 from app.ZillowAPI.ZillowAPICall import SearchZillowByZPID,SearchZillowHomesFSBO
 from datetime import datetime
-from app.ZillowAPI.ZillowDataProcessor import ListingLengthbyBriefListing
+from app.ZillowAPI.ZillowDataProcessor import ListingLengthbyBriefListing, sold_timestamp
 from app.RouteModel.EmailModel import sendEmailListingChange
 
 def ZPIDinDBNotInAPI_FORSALE(zpid, doz, mismanageddict):
@@ -33,7 +33,8 @@ def ZPIDinDBNotInAPI_FORSALE(zpid, doz, mismanageddict):
             brieflist.homeStatus = 'RECENTLY_SOLD'
 
             listresults = ListingLengthbyBriefListing(propertydetail)
-            brieflist.dateSold = listresults['solddate'].timestamp()
+            brieflist.soldtime = sold_timestamp(propertydetail, listresults)
+            brieflist.dateSold = brieflist.soldtime
             brieflist.updateListingLength(listresults)
             brieflistingcontroller.updateBriefListing(brieflist)
         else:
